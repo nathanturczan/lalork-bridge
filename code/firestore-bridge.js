@@ -32,6 +32,7 @@ let config = {
 // State
 let lastBpm = null;
 let lastScaleData = null;
+let lastScalePcsKey = null;     // dedup: unchanged scaleData with NEW custom pitch classes must re-apply
 let lastChordData = null;
 let lastChordVoicingKey = null; // dedup: unchanged chordData with a NEW voicing must re-apply
 let lastChordBassPc = null;     // dedup: unchanged chord with a NEW slash bass must re-apply
@@ -175,6 +176,209 @@ function parseScaleData(scaleData) {
 
     const rootName = ROOT_NAMES[root];
     return { root, rootName, scaleClass, abletonScaleName };
+}
+
+// ---------------------------------------------------------------------------
+// Stand-in scale for custom / microtonal room scales
+//
+// This is the Scale Navigator "12-key rule", mirrored here (inline, like the
+// chord DB, so the frozen device needs no loose files). Live's Scale Awareness
+// is 12-tone, so a room scale with pitches outside 12-TET (a quarter tone, a
+// just interval...) or a custom scale cannot be set directly. Instead the
+// bridge sets the STAND-IN: the standard scale formed by the 12 keys that
+// carry the scale.
+//
+//   1. A 12-TET pitch keeps its key.
+//   2. Every other pitch takes a key the scale leaves free: the key above or
+//      below it. Of the choices, the first whose keys make one of the 57
+//      scales wins; the key above is tried first. No neighbour free: the
+//      nearest free key. No free key at all: the pitch is left out.
+//   3. The result is the keys in use, each key's offset in semitones, and
+//      the stand-in: the one of the 57 scales the keys form, if any.
+//
+// Example: [0, 1.5, 3, 5, 6.5, 8, 10] puts D half-flat on D and G half-flat
+// on G (each -0.5); the keys C D Eb F G Ab Bb form E-flat diatonic.
+//
+// Pinned by the shared test vectors in test/stand-in-scale-test.js. Other
+// Scale Navigator tools implement the same rule; change them together.
+// ---------------------------------------------------------------------------
+
+// The 7 scale classes as intervals above the root, in the rule's own
+// numbering (the shared vectors refer to classes by this index). Only used
+// to recognise a set of keys; what gets sent to Live goes through the
+// bridge's own tables above (parsedScaleForKeyMask).
+const TWELVE_KEY_SCALE_CLASSES = [
+    ['acoustic', [0, 2, 4, 6, 7, 9, 10]],
+    ['diatonic', [0, 2, 4, 5, 7, 9, 11]],
+    ['harmonic_major', [0, 2, 4, 5, 7, 8, 11]],
+    ['harmonic_minor', [0, 2, 3, 5, 7, 8, 11]],
+    ['octatonic', [0, 1, 3, 4, 6, 7, 9, 10]],
+    ['hexatonic', [0, 1, 4, 5, 8, 9]],
+    ['whole_tone', [0, 2, 4, 6, 8, 10]]
+];
+
+const mod12 = (x) => ((x % 12) + 12) % 12;
+const isTwelveTet = (pc) => Math.abs(pc - Math.round(pc)) < 0.01;
+
+/** The first of the 57 scales whose keys are exactly `mask` (bit k = key k, C = 0), or null. */
+function knownScaleForMask(mask) {
+    for (let cls = 0; cls < TWELVE_KEY_SCALE_CLASSES.length; cls++) {
+        for (let root = 0; root < 12; root++) {
+            let m = 0;
+            for (const iv of TWELVE_KEY_SCALE_CLASSES[cls][1]) m |= 1 << ((root + iv) % 12);
+            if (m === mask) return { root, classIndex: cls, scaleClass: TWELVE_KEY_SCALE_CLASSES[cls][0] };
+        }
+    }
+    return null;
+}
+
+/**
+ * The 12-key projection of a scale (the rule above).
+ * @param {number[]} pitchClasses semitones above C, decimals allowed (6.5 = G half-flat)
+ * @returns {{ keyMask: number, keyOffsets: number[], keys: {key:number, offset:number, pitch:number}[],
+ *             standIn: {root:number, classIndex:number, scaleClass:string}|null, leftOut: number[] }}
+ *   keyOffsets[k] is the semitones key k is retuned by (0 for plain); meaningful where bit k of keyMask is set.
+ */
+function twelveKeyProjection(pitchClasses) {
+    const inScale = new Array(12).fill(false);
+    const bent = [];
+    for (const raw of pitchClasses) {
+        const pc = mod12(raw);
+        if (isTwelveTet(pc)) inScale[Math.round(pc) % 12] = true;
+        else bent.push(pc);
+    }
+    const options = bent.map((pc) => {
+        const up = Math.ceil(pc);
+        const down = Math.floor(pc);
+        const opts = [];
+        if (!inScale[up % 12]) opts.push(up);
+        if (!inScale[mod12(down)]) opts.push(down);
+        for (let d = 1; d <= 6 && opts.length === 0; d++) {
+            if (!inScale[(up + d) % 12]) opts.push(up + d);
+            else if (!inScale[mod12(down - d)]) opts.push(down - d);
+        }
+        return opts;
+    });
+    let baseMask = 0;
+    for (let k = 0; k < 12; k++) if (inScale[k]) baseMask |= 1 << k;
+
+    const chosen = new Array(bent.length).fill(null);
+    let best = null;
+    const search = (i, mask) => {
+        if (i === bent.length) {
+            if (best === null) best = chosen.slice();  // the first valid choice, if no scale fits
+            return knownScaleForMask(mask) !== null;
+        }
+        for (const b of options[i]) {
+            const key = mod12(b);
+            if (mask & (1 << key)) continue;  // two bent pitches never share a key
+            chosen[i] = b;
+            if (search(i + 1, mask | (1 << key))) {
+                best = chosen.slice();
+                return true;
+            }
+        }
+        if (options[i].length === 0) {
+            chosen[i] = null;
+            return search(i + 1, mask);
+        }
+        return false;
+    };
+    search(0, baseMask);
+
+    let keyMask = baseMask;
+    const keyOffsets = new Array(12).fill(0);
+    const leftOut = [];
+    bent.forEach((pc, i) => {
+        const b = best ? best[i] : null;
+        if (b === null || b === undefined) {
+            leftOut.push(pc);
+            return;
+        }
+        const key = mod12(b);
+        keyMask |= 1 << key;
+        keyOffsets[key] = pc - b;  // -0.5 / +0.5, or further on a borrowed key
+    });
+    const keys = [];
+    for (let k = 0; k < 12; k++) {
+        if (keyMask & (1 << k)) keys.push({ key: k, offset: keyOffsets[k], pitch: k + keyOffsets[k] });
+    }
+    return { keyMask, keyOffsets, keys, standIn: knownScaleForMask(keyMask), leftOut };
+}
+
+/**
+ * The standard scale whose keys are exactly `mask`, in the same shape (and
+ * with the same root conventions) as parseScaleData — so a stand-in reaches
+ * Live exactly like the equivalent standard room scale would. Null if the
+ * keys form none of the 57 scales.
+ */
+function parsedScaleForKeyMask(mask) {
+    const maskOf = (root, intervals) => intervals.reduce((m, iv) => m | (1 << ((root + iv) % 12)), 0);
+    const result = (root, scaleClass) => ({
+        root, rootName: ROOT_NAMES[root], scaleClass,
+        abletonScaleName: SCALE_CLASS_TO_ABLETON_NAME[scaleClass]
+    });
+    // Symmetric scales: only the roots the room vocabulary uses
+    for (const token of Object.keys(SYMMETRIC_SCALE_ROOTS)) {
+        const scaleClass = token.replace(/_\d+$/, '');
+        const root = SYMMETRIC_SCALE_ROOTS[token];
+        if (maskOf(root, SCALE_CLASS_INTERVALS[scaleClass]) === mask) return result(root, scaleClass);
+    }
+    for (const scaleClass of ['diatonic', 'acoustic', 'harmonic_minor', 'harmonic_major']) {
+        for (let root = 0; root < 12; root++) {
+            if (maskOf(root, SCALE_CLASS_INTERVALS[scaleClass]) === mask) return result(root, scaleClass);
+        }
+    }
+    return null;
+}
+
+/**
+ * The room's scaleInfo ({ id, name, root, pitchClasses, isCustom, ... },
+ * written alongside scaleData) when the stand-in applies: the scale is custom
+ * or has pitches outside 12-TET. Null for a standard scale, a missing or
+ * malformed scaleInfo, or a stale one (id != scaleData, same protection as
+ * chordInfo) — those keep the plain scaleData path.
+ */
+function extractStandInSource(doc, scaleData) {
+    try {
+        const info = doc.fields.scaleInfo.mapValue.fields;
+        if (extractFieldValue(info.id) !== scaleData) return null;
+        const pitchClasses = info.pitchClasses.arrayValue.values.map(v => extractFieldValue(v));
+        if (pitchClasses.length === 0 || pitchClasses.length > 24 ||
+            !pitchClasses.every(pc => typeof pc === 'number' && isFinite(pc))) return null;
+        const isCustom = extractFieldValue(info.isCustom) === true;
+        if (!isCustom && pitchClasses.every(isTwelveTet)) return null;
+        const name = extractFieldValue(info.name);
+        return { pitchClasses, isCustom, name: typeof name === 'string' && name ? name : scaleData };
+    } catch (e) {
+        return null;
+    }
+}
+
+/**
+ * Resolve a custom / microtonal scale to its stand-in, in parseScaleData's
+ * shape plus { standInFor, bent, leftOut }. Null when the keys form none of
+ * the 57 scales (logged here; the caller's dedup makes that once per scale
+ * change, not per poll).
+ */
+function resolveStandInScale(source) {
+    const projection = twelveKeyProjection(source.pitchClasses);
+    const parsed = projection.standIn ? parsedScaleForKeyMask(projection.keyMask) : null;
+    if (!parsed) {
+        const keys = projection.keys.map(k => ROOT_NAMES[k.key]).join(' ');
+        maxApi.post(`Scale: "${source.name}" [${source.pitchClasses.join(' ')}] has no stand-in ` +
+            `(its keys ${keys} form none of the 57 scales) — ` +
+            (source.isCustom ? "Live's scale left unchanged" : 'using its scale id instead'));
+        return null;
+    }
+    const cents = (offset) => Math.round(offset * 1000) / 10;
+    parsed.standInFor = source.name;
+    // Keys that carry a pitch outside 12-TET: [{ key 0-11, cents }]
+    parsed.bent = projection.keys
+        .filter(k => Math.abs(k.offset) >= 0.01)
+        .map(k => ({ key: k.key, cents: cents(k.offset) }));
+    parsed.leftOut = projection.leftOut;
+    return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -742,9 +946,16 @@ function applyHarmonyState(update, doc, holdMs) {
     // --- Scale Data → Direct to Ableton Scale Awareness ---
     // Dedup (lastScaleData / lastChordData) happens at RECEIPT so the 500ms
     // poll doesn't re-schedule the same change while it waits out the hold.
+    // A custom / microtonal scale (scaleInfo) resolves to its stand-in; its
+    // pitch classes join the dedup key so an edited scale with an unchanged
+    // id re-applies. Standard scales: standInSource and the key stay null.
+    const standInSource = typeof update.scaleData === 'string'
+        ? extractStandInSource(doc, update.scaleData) : null;
+    const scalePcsKey = standInSource ? standInSource.pitchClasses.join(',') : null;
     if (update.scaleData === null) {
         if (lastScaleData !== null) {
             lastScaleData = null;
+            lastScalePcsKey = null;
             scheduleApply(holdMs, () => {
                 maxApi.outlet('rootName', '');   // clear scale root display
                 maxApi.outlet('scaleClass', ''); // clear scale class display
@@ -753,9 +964,16 @@ function applyHarmonyState(update, doc, holdMs) {
                 maxApi.post('Scale cleared');
             });
         }
-    } else if (update.scaleData !== undefined && update.scaleData !== lastScaleData) {
+    } else if (update.scaleData !== undefined &&
+               (update.scaleData !== lastScaleData || scalePcsKey !== lastScalePcsKey)) {
         lastScaleData = update.scaleData;
-        const parsed = parseScaleData(update.scaleData);
+        lastScalePcsKey = scalePcsKey;
+        // No stand-in: a custom scale changes nothing in Live (as before); a
+        // standard id carrying microtonal pitches still applies by its id.
+        const parsed = standInSource
+            ? (resolveStandInScale(standInSource) ||
+               (standInSource.isCustom ? null : parseScaleData(update.scaleData)))
+            : parseScaleData(update.scaleData);
 
         if (parsed) scheduleApply(holdMs, () => {
             // Send root_note for live.object (0-11)
@@ -769,7 +987,15 @@ function applyHarmonyState(update, doc, holdMs) {
             // Send scale_name for live.object (exact Ableton string)
             maxApi.outlet('scaleName', parsed.abletonScaleName);
             const approx = parsed.scaleClass === 'hexatonic' ? ' (superset approximation)' : '';
-            maxApi.post(`Scale: ${parsed.rootName} ${display} → Ableton ${parsed.abletonScaleName}${approx}`);
+            if (parsed.standInFor !== undefined) {
+                const bent = parsed.bent.length
+                    ? `; bent keys: ${parsed.bent.map(b => `${ROOT_NAMES[b.key]} ${b.cents > 0 ? '+' : ''}${b.cents}c`).join(', ')}`
+                    : '';
+                const leftOut = parsed.leftOut.length ? `; left out (no free key): ${parsed.leftOut.join(' ')}` : '';
+                maxApi.post(`Scale: "${parsed.standInFor}" → stand-in ${parsed.rootName} ${display} → Ableton ${parsed.abletonScaleName}${approx}${bent}${leftOut}`);
+            } else {
+                maxApi.post(`Scale: ${parsed.rootName} ${display} → Ableton ${parsed.abletonScaleName}${approx}`);
+            }
 
             // Cache scale pitch classes + root for the Scale palette
             const intervals = SCALE_CLASS_INTERVALS[parsed.scaleClass];
@@ -907,6 +1133,7 @@ function stopPolling() {
     currentScalePcs = null;
     lastBpm = null;
     lastScaleData = null;
+    lastScalePcsKey = null;
     lastChordData = null;
     lastChordVoicingKey = null;
     lastChordBassPc = null;
@@ -1392,6 +1619,9 @@ maxApi.addHandler('info', () => {
 // ---------------------------------------------------------------------------
 // Initialization
 // ---------------------------------------------------------------------------
+
+// For the tests only (Max's node.script ignores a script's exports).
+module.exports = { twelveKeyProjection, knownScaleForMask, parsedScaleForKeyMask, parseScaleData };
 
 maxApi.post('Firestore Bridge loaded');
 
